@@ -17,8 +17,8 @@ import (
 	"github.com/PuerkitoBio/goquery"
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/api/bsky"
+	"github.com/bluesky-social/indigo/atproto/atclient"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
-	"github.com/bluesky-social/indigo/xrpc"
 	encoding "github.com/mattn/go-encoding"
 	"golang.org/x/net/html/charset"
 )
@@ -43,7 +43,7 @@ type config struct {
 
 func PostBsky(text string) error {
 	// Bluesky APIにアクセスするためのクライアントを初期化します。
-	cli := &xrpc.Client{
+	cli := &atclient.APIClient{
 		Host: "https://bsky.social",
 	}
 
@@ -64,7 +64,7 @@ func PostBsky(text string) error {
 		return fmt.Errorf("%w", err)
 	}
 	// 認証情報をクライアントに設定します。
-	cli.Auth = &xrpc.AuthInfo{
+	cli.Auth = &atclient.AuthInfo{
 		AccessJwt:  output.AccessJwt,
 		RefreshJwt: output.RefreshJwt,
 		Handle:     output.Handle,
@@ -163,7 +163,7 @@ func extractLinksBytes(text string) []entry {
 }
 
 // 投稿データに外部リンクの詳細（タイトル、説明、サムネイル画像）を追加する関数です。
-func addLink(xrpcc *xrpc.Client, post *bsky.FeedPost, link string) {
+func addLink(xrpcc *atclient.APIClient, post *bsky.FeedPost, link string) {
 	res, _ := http.Get(link)
 	if res == nil {
 		return
