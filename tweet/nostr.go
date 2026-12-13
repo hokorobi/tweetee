@@ -5,11 +5,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
 )
+
+// ハッシュタグ抽出用の正規表現（#の後ろに空白・#・改行以外の文字が続く部分）
+var nostrTagRe = regexp.MustCompile(`(?:^|\s)#([^\s#]+)`)
 
 func PostNostr(text string) error {
 	// 1. 秘密鍵ファイルの読み込みとクレンジング
@@ -51,12 +55,13 @@ func PostNostr(text string) error {
 		return fmt.Errorf("公開鍵の算出に失敗しました: %w", err)
 	}
 
-	// 4. 投稿内容（Event）の作成
+	// 4. 投稿内容（Event）の作成（本文からハッシュタグを抽出して t タグを設定）
+	tags := extractHashtags(text)
 	ev := nostr.Event{
 		PubKey:    pubKey,
 		CreatedAt: nostr.Now(),
 		Kind:      nostr.KindTextNote,
-		Tags:      nil,
+		Tags:      tags,
 		Content:   text,
 	}
 
@@ -81,4 +86,30 @@ func PostNostr(text string) error {
 	}
 
 	return nil
+}
+
+// 本文からハッシュタグを抽出し、Nostrの ["t", tag] タグ一覧（重複排除・小文字化）を返します。
+func extractHashtags(text string) nostr.Tags {
+	matches := nostrTagRe.FindAllStringSubmatch(text, -1)
+	if len(matches) == 0 {
+		return nil
+	}
+
+	var tags nostr.Tags
+	seen := make(map[string]struct{}, len(matches))
+	for _, m := range matches {
+		if len(m) < 2 {
+			continue
+		}
+		tag := strings.ToLower(strings.TrimSpace(m[1]))
+		if tag == "" {
+			continue
+		}
+		if _, exists := seen[tag]; exists {
+			continue
+		}
+		seen[tag] = struct{}{}
+		tags = append(tags, nostr.Tag{"t", tag})
+	}
+	return tags
 }
