@@ -18,6 +18,8 @@ import (
 	"github.com/bluesky-social/indigo/api/atproto"
 	"github.com/bluesky-social/indigo/api/bsky"
 	"github.com/bluesky-social/indigo/atproto/atclient"
+	"github.com/bluesky-social/indigo/atproto/identity"
+	"github.com/bluesky-social/indigo/atproto/syntax"
 	lexutil "github.com/bluesky-social/indigo/lex/util"
 	encoding "github.com/mattn/go-encoding"
 	"golang.org/x/net/html/charset"
@@ -42,33 +44,21 @@ type config struct {
 }
 
 func PostBsky(text string) error {
-	// Bluesky APIにアクセスするためのクライアントを初期化します。
-	cli := &atclient.APIClient{
-		Host: "https://bsky.social",
-	}
-
-	// セッションを作成するための入力データを準備します。
-
 	cfg, err := loadConfig()
 	if err != nil {
 		return fmt.Errorf("%w", err)
 	}
 
-	input := &atproto.ServerCreateSession_Input{
-		Identifier: cfg.Identifier, // Blueskyのハンドル名(xxxxx.bsky.social)
-		Password:   cfg.Password,   // Blueskyのパスワード
-	}
-	// セッション作成のリクエストを送信し、結果を受け取ります。
-	output, err := atproto.ServerCreateSession(context.TODO(), cli, input)
+	ctx := context.Background()
+	atid, err := syntax.ParseAtIdentifier(cfg.Identifier)
 	if err != nil {
-		return fmt.Errorf("%w", err)
+		return fmt.Errorf("invalid identifier: %w", err)
 	}
-	// 認証情報をクライアントに設定します。
-	cli.Auth = &atclient.AuthInfo{
-		AccessJwt:  output.AccessJwt,
-		RefreshJwt: output.RefreshJwt,
-		Handle:     output.Handle,
-		Did:        output.Did,
+
+	// ハンドル/DIDからPDSを解決してログインします。
+	cli, err := atclient.LoginWithPassword(ctx, identity.DefaultDirectory(), atid, cfg.Password, "", nil)
+	if err != nil {
+		return fmt.Errorf("login failed: %w", err)
 	}
 
 	// ここで投稿データを作成します
@@ -118,15 +108,19 @@ func PostBsky(text string) error {
 		}
 	}
 
+	var repo string
+	if cli.AccountDID != nil {
+		repo = cli.AccountDID.String()
+	}
+
 	inp := &atproto.RepoCreateRecord_Input{
 		Collection: "app.bsky.feed.post",
-		Repo:       cli.Auth.Did,
+		Repo:       repo,
 		Record: &lexutil.LexiconTypeDecoder{
 			Val: post,
 		},
 	}
 	// 投稿データをBlueskyに送信します。
-	ctx := context.Background()
 	_, err = atproto.RepoCreateRecord(ctx, cli, inp)
 	if err != nil {
 		return fmt.Errorf("error posting to bluesky: %w", err)
@@ -142,8 +136,8 @@ func extractTagsBytes(text string) []entry {
 		result = append(result, entry{
 			text:  strings.TrimPrefix(text[m[0]:m[1]], "#"),
 			start: int64(len(text[0:m[0]])),
-			end:   int64(len(text[0:m[1]]))},
-		)
+			end:   int64(len(text[0:m[1]])),
+		})
 	}
 	return result
 }
@@ -156,14 +150,14 @@ func extractLinksBytes(text string) []entry {
 		result = append(result, entry{
 			text:  text[m[0]:m[1]],
 			start: int64(len(text[0:m[0]])),
-			end:   int64(len(text[0:m[1]]))},
-		)
+			end:   int64(len(text[0:m[1]])),
+		})
 	}
 	return result
 }
 
 // 投稿データに外部リンクの詳細（タイトル、説明、サムネイル画像）を追加する関数です。
-func addLink(xrpcc *atclient.APIClient, post *bsky.FeedPost, link string) {
+func addLink(cli *atclient.APIClient, post *bsky.FeedPost, link string) {
 	res, _ := http.Get(link)
 	if res == nil {
 		return
@@ -231,7 +225,7 @@ func addLink(xrpcc *atclient.APIClient, post *bsky.FeedPost, link string) {
 	if err != nil {
 		return
 	}
-	resp2, err := atproto.RepoUploadBlob(context.TODO(), xrpcc, bytes.NewReader(b))
+	resp2, err := atproto.RepoUploadBlob(context.TODO(), cli, bytes.NewReader(b))
 	if err != nil {
 		return
 	}
