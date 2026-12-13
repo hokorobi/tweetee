@@ -2,11 +2,15 @@ package tweet
 
 import (
 	"context"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/nbd-wtf/go-nostr"
 	"github.com/nbd-wtf/go-nostr/nip19"
@@ -15,38 +19,22 @@ import (
 // ハッシュタグ抽出用の正規表現（#の後ろに空白・#・改行以外の文字が続く部分）
 var nostrTagRe = regexp.MustCompile(`(?:^|\s)#([^\s#]+)`)
 
+type nostrConfig struct {
+	PrivateKey string   `json:"private_key"`
+	Relays     []string `json:"relays"`
+}
+
 func PostNostr(text string) error {
-	// 1. 秘密鍵ファイルの読み込みとクレンジング
-	keyPath := filepath.Join(os.Getenv("USERPROFILE"), ".nostr")
-	keyBytes, err := os.ReadFile(keyPath)
+	// 1. 設定ファイルの読み込み
+	cfg, err := loadNostrConfig()
 	if err != nil {
-		return fmt.Errorf("秘密鍵ファイルの読み込みに失敗しました: %w", err)
+		return err
 	}
 
-	// 改行コードや余計な空白を除去
-	rawKey := strings.TrimSpace(string(keyBytes))
-
-	var sk string
-
 	// 2. nsec形式かHex形式かを判別してデコード
-	if strings.HasPrefix(rawKey, "nsec1") {
-		var prefix string
-		var value any
-		// nsec1... の場合はNIP-19デコードを行う
-		prefix, value, err = nip19.Decode(rawKey)
-		if err != nil {
-			return fmt.Errorf("nsecのデコードに失敗しました: %w", err)
-		}
-
-		// デコード結果が秘密鍵（string型）であることを確認
-		var ok bool
-		sk, ok = value.(string)
-		if !ok || prefix != "nsec" {
-			return fmt.Errorf("不正な秘密鍵形式です (prefix: %s)", prefix)
-		}
-	} else {
-		// すでにHex形式の場合はそのまま使用
-		sk = rawKey
+	sk, err := parseSecretKey(cfg.PrivateKey)
+	if err != nil {
+		return err
 	}
 
 	// 3. 秘密鍵から公開鍵を算出
@@ -56,33 +44,126 @@ func PostNostr(text string) error {
 	}
 
 	// 4. 投稿内容（Event）の作成（本文からハッシュタグを抽出して t タグを設定）
-	tags := extractHashtags(text)
 	ev := nostr.Event{
 		PubKey:    pubKey,
 		CreatedAt: nostr.Now(),
 		Kind:      nostr.KindTextNote,
-		Tags:      tags,
+		Tags:      extractHashtags(text),
 		Content:   text,
 	}
 
-	// 5. イベントに署名 (デコードした秘密鍵 sk を渡す)
-	err = ev.Sign(sk)
-	if err != nil {
+	// 5. イベントに署名
+	if err := ev.Sign(sk); err != nil {
 		return fmt.Errorf("イベントの署名に失敗しました: %w", err)
 	}
 
-	// 6. リレーに接続して送信
-	ctx := context.Background()
-	relayURL := "wss://relay-jp.nostr.wirednet.jp"
-	relay, err := nostr.RelayConnect(ctx, relayURL)
-	if err != nil {
-		return fmt.Errorf("リレーへの接続に失敗しました: %w", err)
-	}
-	defer relay.Close() // 接続を適切に閉じる
+	// 6. 複数のリレーへ並列送信（1つでも成功すればOKとする）
+	return publishToRelays(ev, cfg.Relays, 10*time.Second)
+}
 
-	// イベントをリレーにPublish
-	if err := relay.Publish(ctx, ev); err != nil {
-		return fmt.Errorf("イベントの送信に失敗しました: %w", err)
+func loadNostrConfig() (*nostrConfig, error) {
+	homeDir, err := os.UserHomeDir()
+	if err != nil {
+		return nil, fmt.Errorf("ホームディレクトリの取得に失敗しました: %w", err)
+	}
+
+	configPath := filepath.Join(homeDir, ".nostr.json")
+	f, err := os.Open(configPath)
+	if err != nil {
+		return nil, fmt.Errorf("設定ファイルの読み込みに失敗しました (%s): %w", configPath, err)
+	}
+	defer f.Close()
+
+	var cfg nostrConfig
+	if err := json.NewDecoder(f).Decode(&cfg); err != nil {
+		return nil, fmt.Errorf("設定ファイルのJSON解析に失敗しました: %w", err)
+	}
+
+	cfg.PrivateKey = strings.TrimSpace(cfg.PrivateKey)
+	if cfg.PrivateKey == "" {
+		return nil, errors.New("設定ファイルに private_key が指定されていません")
+	}
+
+	// 空文字や重複リレーを整理
+	var relays []string
+	seen := make(map[string]struct{}, len(cfg.Relays))
+	for _, r := range cfg.Relays {
+		r = strings.TrimSpace(r)
+		if r == "" {
+			continue
+		}
+		if _, ok := seen[r]; ok {
+			continue
+		}
+		seen[r] = struct{}{}
+		relays = append(relays, r)
+	}
+	if len(relays) == 0 {
+		return nil, errors.New("設定ファイルに有効な relays が1つも指定されていません")
+	}
+	cfg.Relays = relays
+
+	return &cfg, nil
+}
+
+func parseSecretKey(rawKey string) (string, error) {
+	if strings.HasPrefix(rawKey, "nsec1") {
+		prefix, value, err := nip19.Decode(rawKey)
+		if err != nil {
+			return "", fmt.Errorf("nsecのデコードに失敗しました: %w", err)
+		}
+		sk, ok := value.(string)
+		if !ok || prefix != "nsec" {
+			return "", fmt.Errorf("不正な秘密鍵形式です (prefix: %s)", prefix)
+		}
+		return sk, nil
+	}
+	return rawKey, nil
+}
+
+func publishToRelays(ev nostr.Event, relays []string, timeout time.Duration) error {
+	var (
+		wg           sync.WaitGroup
+		mu           sync.Mutex
+		successCount int
+		errs         []error
+	)
+
+	for _, url := range relays {
+		wg.Add(1)
+		go func(relayURL string) {
+			defer wg.Done()
+
+			ctx, cancel := context.WithTimeout(context.Background(), timeout)
+			defer cancel()
+
+			relay, err := nostr.RelayConnect(ctx, relayURL)
+			if err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("%s: 接続失敗: %w", relayURL, err))
+				mu.Unlock()
+				return
+			}
+			defer relay.Close()
+
+			if err := relay.Publish(ctx, ev); err != nil {
+				mu.Lock()
+				errs = append(errs, fmt.Errorf("%s: 送信失敗: %w", relayURL, err))
+				mu.Unlock()
+				return
+			}
+
+			mu.Lock()
+			successCount++
+			mu.Unlock()
+		}(url)
+	}
+
+	wg.Wait()
+
+	// すべてのリレーで失敗した場合のみエラーを返す
+	if successCount == 0 {
+		return fmt.Errorf("すべてのリレーへの送信に失敗しました: %w", errors.Join(errs...))
 	}
 
 	return nil
