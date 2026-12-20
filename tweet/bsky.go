@@ -6,6 +6,10 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"image"
+	_ "image/gif"
+	"image/jpeg"
+	_ "image/png"
 	"io"
 	"net/http"
 	"os"
@@ -24,6 +28,8 @@ import (
 	encoding "github.com/mattn/go-encoding"
 	"golang.org/x/net/html/charset"
 )
+
+const maxThumbBytes = 950_000 // 安全マージン込み（仕様上限は 1,000,000 bytes）
 
 // テキストから抽出されたタグやリンクを表す構造体です。
 type entry struct {
@@ -221,19 +227,97 @@ func addLink(cli *atclient.APIClient, post *bsky.FeedPost, link string) {
 		return
 	}
 	defer resp.Body.Close()
-	b, err := io.ReadAll(resp.Body)
+	b, err := io.ReadAll(io.LimitReader(resp.Body, 10*1024*1024))
 	if err != nil {
 		return
 	}
-	resp2, err := atproto.RepoUploadBlob(context.TODO(), cli, bytes.NewReader(b))
+
+	thumbBytes, mimeType, ok := prepareThumb(b, maxThumbBytes)
+	if !ok {
+		return
+	}
+
+	resp2, err := atproto.RepoUploadBlob(context.TODO(), cli, bytes.NewReader(thumbBytes))
 	if err != nil {
 		return
 	}
 	post.Embed.EmbedExternal.External.Thumb = &lexutil.LexBlob{
 		Ref:      resp2.Blob.Ref,
-		MimeType: http.DetectContentType(b),
+		MimeType: mimeType,
 		Size:     resp2.Blob.Size,
 	}
+}
+
+// prepareThumb はサムネイル画像を maxBytes 以下に収まるよう整形します。
+// 収まらない場合は (nil, "", false) を返し、呼び出し側で Thumb なし投稿にフォールバックします。
+func prepareThumb(src []byte, maxBytes int) ([]byte, string, bool) {
+	if len(src) == 0 || maxBytes <= 0 {
+		return nil, "", false
+	}
+	if len(src) <= maxBytes {
+		return src, http.DetectContentType(src), true
+	}
+
+	img, _, err := image.Decode(bytes.NewReader(src))
+	if err != nil {
+		return nil, "", false
+	}
+
+	qualities := []int{85, 75, 65, 55, 45, 35}
+	scales := []float64{1.0, 0.75, 0.5, 0.35}
+
+	for _, scale := range scales {
+		target := resizeNearest(img, scale)
+		for _, q := range qualities {
+			var buf bytes.Buffer
+			if err := jpeg.Encode(&buf, target, &jpeg.Options{Quality: q}); err != nil {
+				continue
+			}
+			if buf.Len() <= maxBytes {
+				return buf.Bytes(), "image/jpeg", true
+			}
+		}
+	}
+
+	return nil, "", false
+}
+
+// resizeNearest は標準ライブラリのみで画像を縮小します（横幅上限 1280px 基準）。
+func resizeNearest(src image.Image, scale float64) image.Image {
+	bounds := src.Bounds()
+	srcW := bounds.Dx()
+	srcH := bounds.Dy()
+	if srcW <= 0 || srcH <= 0 {
+		return src
+	}
+
+	const maxBaseWidth = 1280
+	baseScale := 1.0
+	if srcW > maxBaseWidth {
+		baseScale = float64(maxBaseWidth) / float64(srcW)
+	}
+
+	dstW := int(float64(srcW) * baseScale * scale)
+	dstH := int(float64(srcH) * baseScale * scale)
+	if dstW < 1 {
+		dstW = 1
+	}
+	if dstH < 1 {
+		dstH = 1
+	}
+	if dstW == srcW && dstH == srcH {
+		return src
+	}
+
+	dst := image.NewRGBA(image.Rect(0, 0, dstW, dstH))
+	for y := 0; y < dstH; y++ {
+		sy := bounds.Min.Y + y*srcH/dstH
+		for x := 0; x < dstW; x++ {
+			sx := bounds.Min.X + x*srcW/dstW
+			dst.Set(x, y, src.At(sx, sy))
+		}
+	}
+	return dst
 }
 
 func loadConfig() (*config, error) {
